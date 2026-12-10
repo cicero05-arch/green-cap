@@ -64,7 +64,7 @@ def simulate(df,p,green_fraction,system):
         tout=float(r["외기온도(℃)"]); solar=max(0,float(r["수평면일사량(W/㎡)"])); wind=max(0,float(r["풍속(m/s)"]))
         hout=max(8,5.7+3.8*wind)
         tbase=tout+(p["base_abs"]*solar)/(hout+u)
-        evap=(p["evap"] if p["irrigation"] else p["dry"])*system["eff"]
+        evap=(system["evap"] if p["irrigation"] else system["dry"])*system["eff"]
         tgreen=tout+max(0,system["alpha"]*solar-solar*evap)/(hout+u)
         qrb=area*u*(tbase-tib)
         qrg=non_green*u*(tbase-tig)+green_area*u*(tgreen-tig)
@@ -92,12 +92,11 @@ def estimate_plan(df,p,fraction,system):
 
 st.title("🌿 Green Cap")
 st.subheader("노후 공공건축물 옥상녹화 열환경 분석 및 계획안 추천")
-st.caption("어린이집·경로당 등 주간 이용시설을 대상으로 기존 건물의 정보가 부족해도 연식별 추정값으로 초기 검토하고, 구조하중·개략 공사비·열환경 개선을 함께 비교합니다.")
+st.caption("노후 건축물의 옥상녹화 대안을 대상으로 연식별 추정값, 구조하중, 개략 공사비와 열환경 개선 효과를 함께 비교합니다.")
 st.warning("중요: 연식만으로 실제 구조내력을 알 수 없습니다. 하중 추천은 계획 단계의 1차 선별이며, 시공 전 구조도면 확인과 구조기술자의 안전성 검토가 반드시 필요합니다.")
 
 with st.sidebar:
     st.header("① 대상 건물")
-    facility=st.selectbox("건축물 용도",["어린이집","경로당","기타 공공건축물"])
     age_group=st.selectbox("건축연도 구분",["1990년대(1990~1999)","1990년 이전(건축연도 직접 입력)"])
     if age_group=="1990년 이전(건축연도 직접 입력)":
         built_year=st.number_input("건축연도 직접 입력",min_value=1900,max_value=1989,value=1985,step=1)
@@ -131,8 +130,7 @@ with st.sidebar:
     ach,au=unknown_number("환기회수 ACH (회/h)",d["ach"],0,10,0.1)
     capacity,cu=unknown_number("실내 유효 열용량 (MJ/K)",d["capacity"],1,500,1)
     initial_indoor=st.number_input("초기 실내온도(℃)",10.0,40.0,26.0,0.5)
-    gain_default={"어린이집":900,"경로당":600,"기타 공공건축물":750}[facility]
-    gain=st.number_input("주간 내부발열량(W)",0.0,20000.0,float(gain_default),100.0)
+    gain=st.number_input("주간 내부발열량(W)",0.0,20000.0,750.0,50.0,help="사람·조명·기기 등에서 발생하는 열의 합계입니다. 건축물 용도와 관계없이 알고 있는 값으로 조정하고, 모르면 기본 추정값을 사용하세요.")
     roof_unknown=st.selectbox("기존 지붕 구성",["모름(건축연도 기준 추정)","콘크리트 150mm + 단열재 100mm","콘크리트 180mm + 단열재 120mm","직접 입력"],index=0)
     if roof_unknown.startswith("모름"):
         roof_layers=d["roof_layers"]; st.caption("적용: "+d["roof_label"])
@@ -236,7 +234,7 @@ if "gc_chosen" in st.session_state:
     chosen=st.session_state["gc_chosen"]; candidates=st.session_state["gc_candidates"]
     st.header("Green Cap 추천 결과")
     yr,ag=st.session_state["gc_age"]
-    st.caption(f"대상 건물: {yr}년 준공 · {ag} · {facility} · {city} | 기상자료: {st.session_state['gc_source']}")
+    st.caption(f"대상 건물: {yr}년 준공 · {ag} · {city} | 기상자료: {st.session_state['gc_source']}")
     if st.session_state["gc_unknown"]:
         st.info("모름으로 선택한 항목에는 연식별 추정값을 적용했습니다: "+", ".join(st.session_state["gc_unknown"]))
     if st.session_state["gc_load_unknown"]:
@@ -258,10 +256,33 @@ if "gc_chosen" in st.session_state:
             st.write(f"총 예비하중: {rr['총 예비하중(kgf/㎡)']:.0f} kgf/㎡")
             st.write(f"구조 검토: {rr['구조하중검토']}")
             st.write(f"예산 검토: {rr['예산검토']}")
-    st.subheader("추천안 비교 그래프")
+    st.subheader("최종 열환경 비교: 기존 건물 vs 최적안 1안·2안")
+    st.caption("동일한 기상자료와 건물 입력조건에서 기존 지붕과 추천안의 주간 평균·누적 결과를 비교합니다.")
+    final_rows=[]
+    baseline_added=False
+    for i,rr in enumerate(chosen):
+        sys=dict(SYSTEMS[rr["유형"]]); sys["alpha"]=0.25
+        result,uu,hv=simulate(st.session_state["gc_weather"],st.session_state["gc_p"],rr["녹지비율(%)"]/100,sys)
+        if not baseline_added:
+            final_rows.append({"비교 대상":"기존 건물", "평균 실내온도(℃)":result["기존 지붕 실내온도(℃)"].mean(),
+                "평균 지붕 표면온도(℃)":result["기존 지붕 표면온도(℃)"].mean(),
+                "주간 지붕 열유입(kWh)":result["기존 지붕 지붕열유입(W)"].clip(lower=0).sum()/1000})
+            baseline_added=True
+        final_rows.append({"비교 대상":f"최적안 {i+1}안 · {rr['유형']} · {rr['녹지비율(%)']:.0f}%",
+            "평균 실내온도(℃)":result["옥상녹화 실내온도(℃)"].mean(),
+            "평균 지붕 표면온도(℃)":result["옥상녹화 표면온도(℃)"].mean(),
+            "주간 지붕 열유입(kWh)":result["옥상녹화 지붕열유입(W)"].clip(lower=0).sum()/1000})
+    final_compare=pd.DataFrame(final_rows)
+    final_metric=st.selectbox("최종 그래프 항목",["평균 실내온도(℃)","평균 지붕 표면온도(℃)","주간 지붕 열유입(kWh)"],key="final_graph_metric")
+    st.plotly_chart(px.bar(final_compare,x="비교 대상",y=final_metric,color="비교 대상",text_auto=".2f",
+        title=f"기존 건물과 최적안의 {final_metric} 비교"),use_container_width=True)
+    st.dataframe(final_compare.round(2),use_container_width=True)
+    st.download_button("기존 건물·최적안 1안·2안 최종 비교표 CSV 다운로드",final_compare.to_csv(index=False).encode("utf-8-sig"),file_name="GreenCap_기존건물_최적안_최종비교.csv",mime="text/csv")
+
+    st.subheader("추천안의 구조·비용 비교")
     compare=pd.DataFrame([{k:r[k] for k in ["유형","녹지비율(%)","평균표면온도저감(℃)","평균실내온도저감(℃)","기본 시스템하중(kgf/㎡)","추가 물고임 하중(kgf/㎡)","총 예비하중(kgf/㎡)","총추정공사비(원)"]} for r in chosen])
-    metric=st.selectbox("그래프 비교 항목",["평균표면온도저감(℃)","평균실내온도저감(℃)","총 예비하중(kgf/㎡)","총추정공사비(원)","녹지비율(%)"])
-    st.plotly_chart(px.bar(compare,x="유형",y=metric,color="녹지비율(%)",text_auto=".2s",title="추천 1안·2안 비교"),use_container_width=True)
+    metric=st.selectbox("추천안 비교 항목",["평균표면온도저감(℃)","평균실내온도저감(℃)","총 예비하중(kgf/㎡)","총추정공사비(원)","녹지비율(%)"],key="plan_graph_metric")
+    st.plotly_chart(px.bar(compare,x="유형",y=metric,color="녹지비율(%)",text_auto=".2s",title="최적안 1안·2안 비교"),use_container_width=True)
     st.dataframe(compare.rename(columns={"유형":"녹화 유형"}).round(2),use_container_width=True)
     st.subheader("추천안별 시간별 열환경 비교")
     tabs=st.tabs([f"추천 {i+1}안" for i in range(len(chosen))])
