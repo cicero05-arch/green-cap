@@ -1,332 +1,304 @@
 # -*- coding: utf-8 -*-
-"""
-한국형 공공건축물 옥상녹화 주간 열환경 분석 웹앱
-수업 개념: 전도·대류(U-value), 일사 흡수, 자연환기(ACH), 1R1C 과도 열전달
-주의: 교육·초기설계용 단순화 모델이며 법정 에너지해석/실측 성능평가를 대체하지 않습니다.
+"""Green Cap | 노후 공공건축물 옥상녹화 열환경·대안 검토 도구
+교육·초기기획용 간이모델. 구조안전진단·실시설계·견적을 대체하지 않음.
 """
 from datetime import date, timedelta
-import math
 import requests
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-st.set_page_config(page_title="그린루프 | 공공건축물 열환경 분석", page_icon="🌿", layout="wide")
-
-# ----------------------------- 지역 데이터 -----------------------------
+st.set_page_config(page_title="Green Cap | 옥상녹화 분석", page_icon="🌿", layout="wide")
 LOCATIONS = {
-    "서울": (37.5665, 126.9780),
-    "인천": (37.4563, 126.7052),
-    "수원": (37.2636, 127.0286),
-    "춘천": (37.8813, 127.7298),
-    "강릉": (37.7519, 128.8761),
-    "대전": (36.3504, 127.3845),
-    "청주": (36.6424, 127.4890),
-    "전주": (35.8242, 127.1480),
-    "광주": (35.1595, 126.8526),
-    "대구": (35.8714, 128.6014),
-    "울산": (35.5384, 129.3114),
-    "부산": (35.1796, 129.0756),
-    "목포": (34.8118, 126.3922),
-    "제주": (33.4996, 126.5312),
+    "서울": (37.5665,126.9780), "인천": (37.4563,126.7052), "수원": (37.2636,127.0286),
+    "춘천": (37.8813,127.7298), "강릉": (37.7519,128.8761), "대전": (36.3504,127.3845),
+    "청주": (36.6424,127.4890), "전주": (35.8242,127.1480), "광주": (35.1595,126.8526),
+    "대구": (35.8714,128.6014), "울산": (35.5384,129.3114), "부산": (35.1796,129.0756),
+    "목포": (34.8118,126.3922), "제주": (33.4996,126.5312)}
+
+# 연식별 기본 추정치: 실제 건축물 실측/도면값이 아니라 자료가 없을 때 쓰는 시나리오 입력값
+AGE_DEFAULTS = {
+    "1990년대(1990~1999)": {"wall_u":0.85,"window_u":3.20,"ach":1.50,"capacity":24.0,"roof_layers": [(0.15,1.6),(0.03,0.20)], "roof_label":"콘크리트 150mm + 노후/불명확 단열층 가정"},
+    "1980년대(1980~1989)": {"wall_u":1.10,"window_u":4.00,"ach":1.80,"capacity":22.0,"roof_layers": [(0.18,1.6)], "roof_label":"콘크리트 180mm(별도 단열 불명확 가정)"},
+    "1970년대(1970~1979)": {"wall_u":1.30,"window_u":4.50,"ach":2.00,"capacity":20.0,"roof_layers": [(0.18,1.6)], "roof_label":"콘크리트 180mm(별도 단열 불명확 가정)"},
+    "1969년 이전": {"wall_u":1.50,"window_u":5.00,"ach":2.20,"capacity":18.0,"roof_layers": [(0.20,1.6)], "roof_label":"콘크리트 200mm(별도 단열 불명확 가정)"},
+}
+# KDS 34 70 46의 유형별 참고 고정하중 수준(kgf/m2 내외)
+SYSTEMS = {
+    "경량형": {"load":120.0,"cost":219000,"fraction":0.35,"dry":0.07,"evap":0.28,"eff":0.70,"depth":10,
+              "desc":"저토심·초화류 중심, 구조 부담을 상대적으로 낮춘 생태형"},
+    "혼합형": {"load":200.0,"cost":280000,"fraction":0.48,"dry":0.10,"evap":0.34,"eff":0.72,"depth":20,
+              "desc":"경량형과 이용형 요소를 절충한 유형"},
+    "중량형": {"load":300.0,"cost":380000,"fraction":0.58,"dry":0.12,"evap":0.38,"eff":0.75,"depth":25,
+              "desc":"두꺼운 식생기반과 이용공간을 고려하는 유형"},
 }
 
-def get_weather(city, lat, lon, selected_date, mode):
-    """Open-Meteo 시간별 기온·일사량·풍속. 자동조회 실패 시 수동자료 사용."""
-    today = date.today()
-    if selected_date < today:
-        endpoint = "https://archive-api.open-meteo.com/v1/archive"
-        params = {
-            "latitude": lat, "longitude": lon,
-            "start_date": selected_date.isoformat(),
-            "end_date": selected_date.isoformat(),
-            "hourly": "temperature_2m,shortwave_radiation,direct_radiation,diffuse_radiation,wind_speed_10m",
-            "timezone": "Asia/Seoul"
-        }
-        source = "Open-Meteo 과거 기상 재분석자료(ERA5 계열)"
+def get_weather(lat, lon, day):
+    today=date.today()
+    if day < today:
+        url="https://archive-api.open-meteo.com/v1/archive"
+        params={"latitude":lat,"longitude":lon,"start_date":day.isoformat(),"end_date":day.isoformat(),
+                "hourly":"temperature_2m,shortwave_radiation,direct_radiation,diffuse_radiation,wind_speed_10m","timezone":"Asia/Seoul"}
+        src="Open-Meteo 과거 기상 재분석자료(ERA5 계열)"
     else:
-        endpoint = "https://api.open-meteo.com/v1/forecast"
-        params = {
-            "latitude": lat, "longitude": lon,
-            "hourly": "temperature_2m,shortwave_radiation,direct_radiation,diffuse_radiation,wind_speed_10m",
-            "timezone": "Asia/Seoul", "forecast_days": 7
-        }
-        source = "Open-Meteo 예보자료"
-    response = requests.get(endpoint, params=params, timeout=20)
-    response.raise_for_status()
-    payload = response.json()["hourly"]
-    df = pd.DataFrame({
-        "시각": pd.to_datetime(payload["time"]),
-        "외기온도(℃)": payload["temperature_2m"],
-        "수평면일사량(W/㎡)": payload["shortwave_radiation"],
-        "직달일사량(W/㎡)": payload["direct_radiation"],
-        "산란일사량(W/㎡)": payload["diffuse_radiation"],
-        "풍속(m/s)": np.array(payload["wind_speed_10m"]) / 3.6
-    })
-    df = df[df["시각"].dt.date == selected_date].copy()
-    if df.empty:
-        raise ValueError("선택한 날짜의 시간별 자료가 없습니다.")
-    return df.reset_index(drop=True), source
+        url="https://api.open-meteo.com/v1/forecast"
+        params={"latitude":lat,"longitude":lon,"hourly":"temperature_2m,shortwave_radiation,direct_radiation,diffuse_radiation,wind_speed_10m",
+                "timezone":"Asia/Seoul","forecast_days":7}
+        src="Open-Meteo 예보자료"
+    res=requests.get(url,params=params,timeout=25); res.raise_for_status(); h=res.json()["hourly"]
+    df=pd.DataFrame({"시각":pd.to_datetime(h["time"]),"외기온도(℃)":h["temperature_2m"],
+        "수평면일사량(W/㎡)":h["shortwave_radiation"],"직달일사량(W/㎡)":h["direct_radiation"],
+        "산란일사량(W/㎡)":h["diffuse_radiation"],"풍속(m/s)":np.array(h["wind_speed_10m"])/3.6})
+    df=df[df["시각"].dt.date==day].copy()
+    if df.empty: raise ValueError("선택한 날짜의 시간별 자료가 없습니다.")
+    return df.reset_index(drop=True),src
 
-def simulate(df, p):
-    """시간별 지붕 표면 간이 열수지 + 실내 1R1C 명시적 시간적분."""
-    dt = 3600.0
-    area = p["roof_area"]
-    green_area = area * p["green_fraction"]
-    conventional_area = area - green_area
-    # 수업자료: R_total = Rsi + Σ(d/λ) + Rso, U=1/R_total
-    r_layers = p["rsi"] + sum(d / k for d, k in p["roof_layers"]) + p["rso"]
-    u_roof = 1.0 / r_layers
-    # 지붕을 제외한 외피 열손실계수
-    h_opaque = p["wall_area"] * p["wall_u"] + p["window_area"] * p["window_u"]
-    # 수업자료 Part 2: 환기 열손실계수 = 0.33 × ACH × 체적 (W/K)
-    h_vent = 0.33 * p["ach"] * p["volume"]
-    h_total = h_opaque + h_vent + area * u_roof
-    # 실내 유효 열용량(J/K): 공기뿐 아니라 내장재·가구의 열관성을 대표하는 입력값
-    capacitance = p["effective_capacity_mj"] * 1e6
-    indoor_base = p["initial_indoor"]
-    indoor_green = p["initial_indoor"]
-    rows = []
-    for _, row in df.iterrows():
-        tout = float(row["외기온도(℃)"])
-        solar = max(0.0, float(row["수평면일사량(W/㎡)"]))
-        wind = max(0.0, float(row["풍속(m/s)"]))
-        # 외부 대류계수의 단순 경험식. 수업의 Qcv=A·hc·ΔT 구조 사용
-        h_out = max(8.0, 5.7 + 3.8 * wind)
-        # 기본 지붕(어두운 방수층)과 녹화지붕의 유효 흡수율
-        alpha_base = p["base_absorptivity"]
-        alpha_green = p["green_absorptivity"]
-        # 증발산 냉각은 일사량의 일정 비율을 잠열로 전환하는 단순화 계수
-        evap_fraction = p["evap_fraction"] if p["irrigation"] else p["dry_evap_fraction"]
-        latent_wm2 = solar * evap_fraction * p["evap_efficiency"]
-        # 표면 열수지의 간이 정상해: 흡수일사 - 잠열 = 외기대류 + 지붕전도
-        t_surface_base = tout + (alpha_base * solar) / (h_out + u_roof)
-        t_surface_green = tout + max(0.0, alpha_green * solar - latent_wm2) / (h_out + u_roof)
-        # 혼합지붕: 녹화면적/비녹화면적 각각의 지붕 전도열
-        q_roof_base = area * u_roof * (t_surface_base - indoor_base)
-        q_roof_green = (
-            conventional_area * u_roof * (t_surface_base - indoor_green)
-            + green_area * u_roof * (t_surface_green - indoor_green)
-        )
-        # 벽·창 및 환기 열유입(외기와 실내의 차이)
-        q_other_base = (h_opaque + h_vent) * (tout - indoor_base)
-        q_other_green = (h_opaque + h_vent) * (tout - indoor_green)
-        # 내부발열(인원·조명·기기)을 주간 일정 입력으로 반영
-        q_base = q_roof_base + q_other_base + p["internal_gain"]
-        q_green = q_roof_green + q_other_green + p["internal_gain"]
-        indoor_base += (q_base / capacitance) * dt
-        indoor_green += (q_green / capacitance) * dt
-        rows.append({
-            "시각": row["시각"], "외기온도(℃)": tout,
-            "일사량(W/㎡)": solar, "풍속(m/s)": wind,
-            "기존 지붕 표면온도(℃)": t_surface_base,
-            "옥상녹화 표면온도(℃)": (conventional_area*t_surface_base + green_area*t_surface_green)/area,
-            "기존 지붕 실내온도(℃)": indoor_base,
-            "옥상녹화 실내온도(℃)": indoor_green,
-            "기존 지붕 지붕열유입(W)": q_roof_base,
-            "옥상녹화 지붕열유입(W)": q_roof_green
-        })
-    out = pd.DataFrame(rows)
-    # 분석시간은 사용자 지정 주간 이용시간으로 제한
-    out = out[(out["시각"].dt.hour >= p["use_start"]) & (out["시각"].dt.hour < p["use_end"])].copy()
-    return out, u_roof, h_vent
+def simulate(df,p,green_fraction,system):
+    dt=3600.0; area=p["roof_area"]; green_area=area*green_fraction; non_green=area-green_area
+    u=1/(p["rsi"]+sum(d/k for d,k in p["roof_layers"])+p["rso"])
+    h_opaque=p["wall_area"]*p["wall_u"]+p["window_area"]*p["window_u"]
+    h_vent=0.33*p["ach"]*p["volume"]; cap=p["capacity"]*1e6
+    ti0=p["initial_indoor"]; tib=ti0; tig=ti0; rows=[]
+    for _,r in df.iterrows():
+        tout=float(r["외기온도(℃)"]); solar=max(0,float(r["수평면일사량(W/㎡)"])); wind=max(0,float(r["풍속(m/s)"]))
+        hout=max(8,5.7+3.8*wind)
+        tbase=tout+(p["base_abs"]*solar)/(hout+u)
+        evap=(p["evap"] if p["irrigation"] else p["dry"])*system["eff"]
+        tgreen=tout+max(0,system["alpha"]*solar-solar*evap)/(hout+u)
+        qrb=area*u*(tbase-tib)
+        qrg=non_green*u*(tbase-tig)+green_area*u*(tgreen-tig)
+        qo_b=(h_opaque+h_vent)*(tout-tib); qo_g=(h_opaque+h_vent)*(tout-tig)
+        tib+=(qrb+qo_b+p["gain"])/cap*dt; tig+=(qrg+qo_g+p["gain"])/cap*dt
+        rows.append({"시각":r["시각"],"외기온도(℃)":tout,"기존 지붕 표면온도(℃)":tbase,
+            "옥상녹화 표면온도(℃)":(non_green*tbase+green_area*tgreen)/area,
+            "기존 지붕 실내온도(℃)":tib,"옥상녹화 실내온도(℃)":tig,
+            "기존 지붕 지붕열유입(W)":qrb,"옥상녹화 지붕열유입(W)":qrg})
+    out=pd.DataFrame(rows); out=out[(out["시각"].dt.hour>=p["start"])&(out["시각"].dt.hour<p["end"])].copy()
+    return out,u,h_vent
 
-# ----------------------------- 화면 -----------------------------
-st.title("🌿 그린루프 | 공공건축물 옥상녹화 열환경 분석")
-st.caption("어린이집·경로당 등 주간 이용 공공건축물의 옥상녹화 적용 전후를 비교하는 교육·초기설계용 도구")
-st.info("분석 범위: 주간 시간대의 지붕 표면온도, 지붕 열유입량, 실내온도 변화. 결과는 입력 가정과 단순화 모델에 따른 비교값이며 실측값이나 법정 에너지성능평가 결과가 아닙니다.")
+def estimate_plan(df,p,fraction,system):
+    sys=dict(system); sys["alpha"]=0.25
+    out,u,hv=simulate(df,p,fraction,sys)
+    if out.empty: return None
+    surf=float(out["기존 지붕 표면온도(℃)"].mean()-out["옥상녹화 표면온도(℃)"].mean())
+    indoor=float(out["기존 지붕 실내온도(℃)"].mean()-out["옥상녹화 실내온도(℃)"].mean())
+    base=float(out["기존 지붕 지붕열유입(W)"].clip(lower=0).sum()/1000)
+    green=float(out["옥상녹화 지붕열유입(W)"].clip(lower=0).sum()/1000)
+    saved=max(0,base-green); area=p["roof_area"]*fraction; cost=area*system["cost"]
+    return {"유형":system["name"],"녹지비율(%)":fraction*100,"녹화면적(㎡)":area,"기본 시스템하중(kgf/㎡)":system["load"],
+        "총추정공사비(원)":cost,"평균표면온도저감(℃)":surf,"평균실내온도저감(℃)":indoor,"주간지붕열유입감소(kWh)":saved,
+        "_result":out,"_u":u,"_hv":hv}
+
+st.title("🌿 Green Cap")
+st.subheader("노후 공공건축물 옥상녹화 열환경 분석 및 계획안 추천")
+st.caption("어린이집·경로당 등 주간 이용시설을 대상으로 기존 건물의 정보가 부족해도 연식별 추정값으로 초기 검토하고, 구조하중·개략 공사비·열환경 개선을 함께 비교합니다.")
+st.warning("중요: 연식만으로 실제 구조내력을 알 수 없습니다. 하중 추천은 계획 단계의 1차 선별이며, 시공 전 구조도면 확인과 구조기술자의 안전성 검토가 반드시 필요합니다.")
 
 with st.sidebar:
-    st.header("① 건축물 및 기상 조건")
-    facility = st.selectbox("건축물 유형", ["어린이집", "경로당", "기타 공공건축물"])
-    city = st.selectbox("지역", list(LOCATIONS.keys()), index=0)
-    lat0, lon0 = LOCATIONS[city]
-    lat = st.number_input("위도", value=float(lat0), format="%.4f")
-    lon = st.number_input("경도", value=float(lon0), format="%.4f")
-    selected_date = st.date_input("분석 날짜", value=date(2025, 8, 15), min_value=date(1940,1,1), max_value=date.today()+timedelta(days=6))
-    weather_mode = st.radio("기상자료 방식", ["자동 조회 후 직접 수정", "직접 입력"], index=0)
-    st.caption("자동 조회는 Open-Meteo의 시간별 기온·일사량·풍속을 사용합니다. 한국 기상청 ASOS 관측자료와 동일한 자료는 아닙니다.")
-    st.divider()
-    st.header("② 건축물 규모")
-    roof_area = st.number_input("전체 지붕 면적 (㎡)", 20.0, 10000.0, 300.0, 10.0)
-    green_fraction_pct = st.slider("옥상녹화 적용 비율 (%)", 0, 100, 80, 5)
-    wall_area = st.number_input("외벽 면적 (㎡)", 20.0, 10000.0, 250.0, 10.0)
-    window_area = st.number_input("창 면적 (㎡)", 1.0, 2000.0, 45.0, 1.0)
-    volume = st.number_input("실내 체적 (㎥)", 50.0, 50000.0, 900.0, 50.0)
-    st.divider()
-    st.header("③ 기존 건물 외피")
-    wall_u = st.number_input("외벽 열관류율 U (W/㎡K)", 0.1, 5.0, 0.45, 0.05)
-    window_u = st.number_input("창 열관류율 U (W/㎡K)", 0.5, 7.0, 2.0, 0.1)
-    ach = st.number_input("환기회수 ACH (회/h)", 0.0, 10.0, 1.0, 0.1)
-    initial_indoor = st.number_input("초기 실내온도 (℃)", 10.0, 40.0, 26.0, 0.5)
-    effective_capacity_mj = st.number_input("실내 유효 열용량 (MJ/K)", 1.0, 500.0, 30.0, 1.0,
-        help="공기와 벽체·바닥·가구의 열관성을 합친 등가값입니다. 실측/설계자료가 없으면 가정값으로 표시하세요.")
-    default_gain = {"어린이집": 900.0, "경로당": 600.0, "기타 공공건축물": 750.0}[facility]
-    internal_gain = st.number_input("주간 내부발열량 (W)", 0.0, 20000.0, default_gain, 100.0,
-        help="시설 유형별 초기 참고값입니다. 실제 재실인원·조명·기기 발열 자료가 있으면 수정하세요.")
-    st.caption(f"{facility} 선택에 따른 내부발열 초기 참고값: {default_gain:.0f} W (사용자가 수정 가능)")
-    st.divider()
-    st.header("④ 지붕 및 녹화층")
-    rsi = st.number_input("실내 표면 열저항 Rsi (㎡K/W)", 0.05, 0.3, 0.10, 0.01)
-    rso = st.number_input("외기 표면 열저항 Rso (㎡K/W)", 0.02, 0.2, 0.04, 0.01)
-    base_layers_text = st.selectbox("기존 지붕 구성(예시)", ["콘크리트 150mm + 단열재 100mm", "콘크리트 180mm + 단열재 120mm", "사용자 지정 단일층"])
-    if base_layers_text.startswith("콘크리트 150"):
-        roof_layers = [(0.15, 1.6), (0.10, 0.035)]
-    elif base_layers_text.startswith("콘크리트 180"):
-        roof_layers = [(0.18, 1.6), (0.12, 0.035)]
+    st.header("① 대상 건물")
+    facility=st.selectbox("건축물 용도",["어린이집","경로당","기타 공공건축물"])
+    age_group=st.selectbox("건축연도 구분",["1990년대(1990~1999)","1990년 이전(건축연도 직접 입력)"])
+    if age_group=="1990년 이전(건축연도 직접 입력)":
+        built_year=st.number_input("건축연도 직접 입력",min_value=1900,max_value=1989,value=1985,step=1)
+        if built_year >= 1980: age_defaults_key="1980년대(1980~1989)"
+        elif built_year >= 1970: age_defaults_key="1970년대(1970~1979)"
+        else: age_defaults_key="1969년 이전"
     else:
-        d_custom = st.number_input("지붕층 두께 (m)", 0.01, 1.0, 0.20, 0.01)
-        k_custom = st.number_input("지붕층 열전도율 (W/mK)", 0.02, 3.0, 0.20, 0.01)
-        roof_layers = [(d_custom, k_custom)]
-    st.caption("녹화층은 지붕 위 표면 열수지의 일사 차폐·증발산 효과로 단순 반영합니다. 기존 지붕 단열층 U값과 녹화층 효과를 중복 계산하지 않도록 구성했습니다.")
-    base_absorptivity = st.slider("기존 지붕 태양복사 흡수율", 0.1, 0.98, 0.90, 0.01)
-    green_absorptivity = st.slider("녹화면 유효 태양복사 흡수율", 0.05, 0.80, 0.25, 0.01)
-    soil_depth_cm = st.slider("토양층 두께 (cm) - 참고 입력", 5, 40, 15, 1)
-    evap_fraction = st.slider("관수 시 증발산 잠열 전환 비율", 0.0, 0.8, 0.35, 0.05)
-    dry_evap_fraction = st.slider("비관수 시 증발산 잠열 전환 비율", 0.0, 0.5, 0.10, 0.05)
-    evap_efficiency = st.slider("증발산 유효계수", 0.0, 1.0, 0.70, 0.05)
-    irrigation = st.checkbox("분석일 관수 실시", value=True)
-    st.divider()
-    st.header("⑤ 주간 이용 조건")
-    use_start = st.slider("이용 시작 시각", 6, 12, 8)
-    use_end = st.slider("이용 종료 시각", 13, 22, 18)
-    if use_end <= use_start:
-        st.error("이용 종료 시각은 시작 시각보다 늦어야 합니다.")
+        built_year=st.number_input("건축연도 직접 입력",min_value=1990,max_value=1999,value=1995,step=1)
+        age_defaults_key="1990년대(1990~1999)"
+    city=st.selectbox("지역",list(LOCATIONS.keys()),index=0); lat0,lon0=LOCATIONS[city]
+    lat=st.number_input("위도",value=float(lat0),format="%.4f"); lon=st.number_input("경도",value=float(lon0),format="%.4f")
+    selected_date=st.date_input("분석 날짜",value=date(2025,8,15),min_value=date(1940,1,1),max_value=date.today()+timedelta(days=6))
+    weather_mode=st.radio("기상자료",["자동 조회 후 직접 수정","직접 입력"],index=0)
+    st.caption("자동 기상자료는 Open-Meteo 자료이며 기상청 ASOS 실측자료와 동일하지 않습니다.")
+    st.divider(); st.header("② 건물 규모")
+    roof_area=st.number_input("전체 지붕 면적(㎡)",20.0,10000.0,300.0,10.0)
+    wall_area=st.number_input("외벽 면적(㎡)",20.0,10000.0,250.0,10.0)
+    window_area=st.number_input("창 면적(㎡)",1.0,2000.0,45.0,1.0)
+    volume=st.number_input("실내 체적(㎥)",50.0,50000.0,900.0,50.0)
+    st.caption("아래 외피·설비 항목은 모르면 '모름'으로 두세요. 선택한 건축연도에 맞는 초기 추정값을 적용합니다.")
+    st.divider(); st.header("③ 기존 건물 정보")
+    d=AGE_DEFAULTS[age_defaults_key]
+    def unknown_number(label,default,lo,hi,step,fmt=None):
+        mode=st.selectbox(label,["모름(건축연도 기준 추정)","알고 있음 - 직접 입력"],key="mode_"+label)
+        if mode.startswith("모름"):
+            st.caption(f"적용 추정값: {default:g}")
+            return float(default),True
+        return float(st.number_input(label+" 직접 입력",min_value=float(lo),max_value=float(hi),value=float(default),step=float(step),key="value_"+label)),False
+    wall_u,wu=unknown_number("외벽 열관류율 U (W/㎡K)",d["wall_u"],0.1,5,0.05)
+    window_u,wnu=unknown_number("창 열관류율 U (W/㎡K)",d["window_u"],0.5,7,0.1)
+    ach,au=unknown_number("환기회수 ACH (회/h)",d["ach"],0,10,0.1)
+    capacity,cu=unknown_number("실내 유효 열용량 (MJ/K)",d["capacity"],1,500,1)
+    initial_indoor=st.number_input("초기 실내온도(℃)",10.0,40.0,26.0,0.5)
+    gain_default={"어린이집":900,"경로당":600,"기타 공공건축물":750}[facility]
+    gain=st.number_input("주간 내부발열량(W)",0.0,20000.0,float(gain_default),100.0)
+    roof_unknown=st.selectbox("기존 지붕 구성",["모름(건축연도 기준 추정)","콘크리트 150mm + 단열재 100mm","콘크리트 180mm + 단열재 120mm","직접 입력"],index=0)
+    if roof_unknown.startswith("모름"):
+        roof_layers=d["roof_layers"]; st.caption("적용: "+d["roof_label"])
+    elif roof_unknown.startswith("콘크리트 150"):
+        roof_layers=[(0.15,1.6),(0.10,0.035)]
+    elif roof_unknown.startswith("콘크리트 180"):
+        roof_layers=[(0.18,1.6),(0.12,0.035)]
+    else:
+        dd=st.number_input("지붕층 두께(m)",0.01,1.0,0.20,0.01); kk=st.number_input("지붕층 열전도율(W/mK)",0.02,3.0,0.20,0.01); roof_layers=[(dd,kk)]
+    st.divider(); st.header("④ 구조·예산 조건")
+    load_mode=st.radio("옥상 추가 허용하중 자료",["모름(보수적 계획기준 적용)","구조검토 자료를 알고 있음"],index=0)
+    if load_mode.startswith("구조"):
+        allowable_load=st.number_input("녹화시스템에 배정 가능한 추가 고정하중(kgf/㎡)",20.0,600.0,120.0,10.0)
+    else:
+        allowable_load=120.0
+        st.caption("실제 허용하중이 아닙니다. 경량형 검토를 우선하기 위한 참고 상한(약 120 kgf/㎡)입니다.")
+    ponding_depth=st.number_input("배수 불량 시 추가 물고임 깊이(mm)",0,200,30,5,help="물 1mm는 약 1kgf/㎡입니다. 제조사 시스템 중량에 포함되지 않은 별도 지붕 물고임만 입력하세요. 토양 포화중량을 다시 더하지 않습니다.")
+    ponding_load=float(ponding_depth)  # 1 mm water depth ≈ 1 kg/m² ≈ 1 kgf/m²
+    st.caption(f"배수 불량 시 별도 물고임 추가하중: {ponding_load:.0f} kgf/㎡. 토양층은 포화중량 기준의 시스템 하중을 사용한다는 전제입니다.")
+    budget_mode=st.radio("공사 예산",["미정(유형별 단가로 비교)","예산 직접 입력"],index=0)
+    budget=st.number_input("총 공사 예산(만원)",100.0,100000.0,3000.0,100.0)*10000 if budget_mode.startswith("예산") else None
+    cost_light=st.number_input("경량형 단가(원/㎡)",50000,1000000,219000,10000)
+    cost_mix=st.number_input("혼합형 단가(원/㎡)",50000,1500000,280000,10000)
+    cost_heavy=st.number_input("중량형 단가(원/㎡)",50000,2000000,380000,10000)
+    st.caption("단가는 개략 비교용 가정값이며 현장 여건·방수보수·양중·설계·구조보강 비용에 따라 크게 달라집니다.")
+    st.divider(); st.header("⑤ 옥상녹화 조건")
+    base_abs=st.slider("기존 지붕 태양복사 흡수율",0.1,0.98,0.90,0.01)
+    irrigation=st.checkbox("관수 계획 있음",value=True)
+    start=st.slider("주간 이용 시작 시각",6,12,8); end=st.slider("주간 이용 종료 시각",13,22,18)
 
-p = {
-    "roof_area": roof_area, "green_fraction": green_fraction_pct/100,
-    "wall_area": wall_area, "window_area": window_area, "volume": volume,
-    "wall_u": wall_u, "window_u": window_u, "ach": ach,
-    "initial_indoor": initial_indoor, "effective_capacity_mj": effective_capacity_mj,
-    "internal_gain": internal_gain, "rsi": rsi, "rso": rso, "roof_layers": roof_layers,
-    "base_absorptivity": base_absorptivity, "green_absorptivity": green_absorptivity,
-    "evap_fraction": evap_fraction, "dry_evap_fraction": dry_evap_fraction,
-    "evap_efficiency": evap_efficiency, "irrigation": irrigation,
-    "use_start": use_start, "use_end": use_end
-}
+p={"roof_area":roof_area,"wall_area":wall_area,"window_area":window_area,"volume":volume,"wall_u":wall_u,"window_u":window_u,
+   "ach":ach,"capacity":capacity,"initial_indoor":initial_indoor,"gain":gain,"roof_layers":roof_layers,"rsi":0.10,"rso":0.04,
+   "base_abs":base_abs,"irrigation":irrigation,"start":start,"end":end}
 
 st.subheader("기상자료")
-weather_df = None
-weather_source = "사용자 직접 입력"
-if weather_mode == "자동 조회 후 직접 수정":
+weather=None; weather_source="사용자 직접 입력"
+if weather_mode=="자동 조회 후 직접 수정":
     try:
-        with st.spinner("선택한 지역의 시간별 기상자료를 불러오는 중입니다..."):
-            weather_df, weather_source = get_weather(city, lat, lon, selected_date, weather_mode)
-        st.success(f"기상자료 불러오기 완료 · {weather_source}")
-    except Exception as e:
-        st.warning(f"자동 기상자료 조회에 실패했습니다: {e}. 아래 표에 직접 입력해 분석할 수 있습니다.")
-if weather_df is None:
-    hours = pd.date_range(f"{selected_date} 00:00", periods=24, freq="h")
-    # 수동입력 기본 예시 프로파일(실측 기상자료가 아님)
-    temps = [24,24,23,23,22,22,23,25,27,29,31,32,33,34,34,33,32,31,29,28,27,26,25,24]
-    solar = [0,0,0,0,0,0,20,100,250,420,600,720,800,760,650,480,280,100,10,0,0,0,0,0]
-    weather_df = pd.DataFrame({"시각":hours, "외기온도(℃)":temps, "수평면일사량(W/㎡)":solar,
-                               "직달일사량(W/㎡)":np.array(solar)*0.7,
-                               "산란일사량(W/㎡)":np.array(solar)*0.3, "풍속(m/s)": [1.5]*24})
-    st.caption("표의 초기값은 테스트용 예시이며 실제 기상 관측값이 아닙니다. 분석 전에 직접 수정하거나 자동 조회를 사용하세요.")
+        with st.spinner("시간별 기상자료를 불러오는 중입니다..."):
+            weather,weather_source=get_weather(lat,lon,selected_date)
+        st.success("기상자료 조회 완료: "+weather_source)
+    except Exception as e: st.warning(f"자동 조회 실패: {e}. 예시자료를 표시하므로 직접 수정하거나 날짜를 바꿔 주세요.")
+if weather is None:
+    hours=pd.date_range(f"{selected_date} 00:00",periods=24,freq="h")
+    temps=[24,24,23,23,22,22,23,25,27,29,31,32,33,34,34,33,32,31,29,28,27,26,25,24]
+    solar=[0,0,0,0,0,0,20,100,250,420,600,720,800,760,650,480,280,100,10,0,0,0,0,0]
+    weather=pd.DataFrame({"시각":hours,"외기온도(℃)":temps,"수평면일사량(W/㎡)":solar,"직달일사량(W/㎡)":np.array(solar)*.7,"산란일사량(W/㎡)":np.array(solar)*.3,"풍속(m/s)":[1.5]*24})
+    st.caption("초기 표는 테스트용 예시이며 실측 기상자료가 아닙니다.")
+edited=st.data_editor(weather,use_container_width=True,num_rows="fixed",column_config={
+    "시각":st.column_config.DatetimeColumn("시각",disabled=True,format="MM-DD HH:mm"),
+    "외기온도(℃)":st.column_config.NumberColumn("외기온도(℃)",format="%.1f"),
+    "수평면일사량(W/㎡)":st.column_config.NumberColumn("수평면 일사량(W/㎡)",min_value=0),
+    "직달일사량(W/㎡)":st.column_config.NumberColumn("직달 일사량(W/㎡)",min_value=0),
+    "산란일사량(W/㎡)":st.column_config.NumberColumn("산란 일사량(W/㎡)",min_value=0),
+    "풍속(m/s)":st.column_config.NumberColumn("풍속(m/s)",min_value=0)},key="weather_edit")
 
-# 자동 조회에서도 표를 직접 편집할 수 있도록 편집기 제공
-edited = st.data_editor(
-    weather_df,
-    use_container_width=True,
-    num_rows="fixed",
-    column_config={
-        "시각": st.column_config.DatetimeColumn("시각", disabled=True, format="MM-DD HH:mm"),
-        "외기온도(℃)": st.column_config.NumberColumn("외기온도 (℃)", format="%.1f"),
-        "수평면일사량(W/㎡)": st.column_config.NumberColumn("수평면 일사량 (W/㎡)", min_value=0, format="%.0f"),
-        "직달일사량(W/㎡)": st.column_config.NumberColumn("직달 일사량 (W/㎡)", min_value=0, format="%.0f"),
-        "산란일사량(W/㎡)": st.column_config.NumberColumn("산란 일사량 (W/㎡)", min_value=0, format="%.0f"),
-        "풍속(m/s)": st.column_config.NumberColumn("풍속 (m/s)", min_value=0, format="%.1f"),
-    }, key="weather_editor"
-)
-
-if st.button("🌱 옥상녹화 열환경 분석 실행", type="primary", use_container_width=True):
-    if use_end <= use_start:
-        st.error("주간 이용시간을 확인하세요.")
-    elif green_fraction_pct <= 0:
-        st.error("옥상녹화 적용 비율을 1% 이상 설정하세요.")
-    elif edited[["외기온도(℃)", "수평면일사량(W/㎡)", "풍속(m/s)"]].isna().any().any():
-        st.error("기상자료의 빈칸을 채워주세요.")
+st.divider(); st.header("옥상녹화 최적 계획안 찾기")
+st.write("녹지비율 20~100%와 경량형·혼합형·중량형을 조합해 열환경 개선, 구조하중, 개략 공사비를 비교합니다.")
+if st.button("🌱 Green Cap 추천 분석 실행",type="primary",use_container_width=True):
+    if end<=start: st.error("이용 종료 시각은 시작 시각보다 늦어야 합니다.")
+    elif edited[["외기온도(℃)","수평면일사량(W/㎡)","풍속(m/s)"]].isna().any().any(): st.error("기상자료의 빈칸을 채워 주세요.")
     else:
-        result, u_roof, h_vent = simulate(edited, p)
-        if result.empty:
-            st.error("선택한 주간 이용시간에 해당하는 시간별 자료가 없습니다.")
+        systems=[]
+        for name,s in SYSTEMS.items():
+            ss=dict(s); ss["name"]=name; ss["cost"]={"경량형":cost_light,"혼합형":cost_mix,"중량형":cost_heavy}[name]
+            systems.append(ss)
+        rows=[]
+        for ss in systems:
+            for frac in [0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0]:
+                x=estimate_plan(edited,p,frac,ss)
+                if x:
+                    x["추가 물고임 하중(kgf/㎡)"]=ponding_load
+                    x["총 예비하중(kgf/㎡)"]=ss["load"]+ponding_load
+                    x["구조하중검토"]="구조자료 확인 필요(안전판정 불가)" if load_mode.startswith("모름") else ("입력 허용하중 이내(예비검토)" if x["총 예비하중(kgf/㎡)"]<=allowable_load else "입력 허용하중 초과")
+                    x["예산검토"]="예산 미정" if budget is None else ("예산 이내" if x["총추정공사비(원)"]<=budget else "예산 초과")
+                    rows.append(x)
+        candidates=pd.DataFrame(rows)
+        # 모르는 구조하중은 경량형만 추천 후보로 두되, 안전 적합 판정은 하지 않는다.
+        if load_mode.startswith("모름"):
+            pool=candidates[candidates["유형"]=="경량형"].copy()
         else:
-            st.session_state["result"] = result
-            st.session_state["u_roof"] = u_roof
-            st.session_state["h_vent"] = h_vent
-            st.session_state["source"] = weather_source
-            st.session_state["params"] = p
+            pool=candidates[candidates["총 예비하중(kgf/㎡)"]<=allowable_load].copy()
+        if budget is not None: pool=pool[pool["총추정공사비(원)"]<=budget]
+        if pool.empty:
+            st.warning("입력한 허용하중과 물고임 조건을 동시에 만족하는 녹화 유형이 없습니다. 추천을 강행하지 않습니다. 물고임 조건·녹화시스템을 재검토하거나 구조전문가 검토가 필요합니다.")
+            pool=candidates.iloc[0:0].copy()
+        # 점수는 표면/실내온도 개선과 열유입 감소에 가중치를 주고, 비용을 완만히 감점
+        pool["추천점수"]=(pool["평균표면온도저감(℃)"].clip(lower=0)*0.45 + pool["평균실내온도저감(℃)"].clip(lower=0)*1.5 + pool["주간지붕열유입감소(kWh)"].clip(lower=0)*0.02) / (1+pool["총추정공사비(원)"]/max(1,roof_area*300000))
+        pool=pool.sort_values("추천점수",ascending=False)
+        # 서로 다른 대안으로 보여주기 위해 상위 2개(가능하면 서로 다른 비율)
+        chosen=[]
+        for _,rr in pool.iterrows():
+            if not chosen or all(abs(rr["녹지비율(%)"]-z["녹지비율(%)"])>=9 or rr["유형"]!=z["유형"] for z in chosen): chosen.append(rr)
+            if len(chosen)==2: break
+        if len(chosen)<2 and len(pool)>1: chosen.append(pool.iloc[1])
+        st.session_state["gc_candidates"]=candidates; st.session_state["gc_chosen"]=chosen; st.session_state["gc_weather"]=edited.copy()
+        st.session_state["gc_p"]=p; st.session_state["gc_age"]=(built_year,age_defaults_key); st.session_state["gc_unknown"]=[x for x,b in [("외벽 U값",wu),("창 U값",wnu),("환기회수",au),("실내 열용량",cu)] if b]
+        st.session_state["gc_source"]=weather_source; st.session_state["gc_load_unknown"]=load_mode.startswith("모름")
 
-if "result" in st.session_state:
-    result = st.session_state["result"]
-    u_roof = st.session_state["u_roof"]
-    h_vent = st.session_state["h_vent"]
-    st.divider()
-    st.header("분석 결과")
-    mean_surface_base = result["기존 지붕 표면온도(℃)"].mean()
-    mean_surface_green = result["옥상녹화 표면온도(℃)"].mean()
-    mean_indoor_base = result["기존 지붕 실내온도(℃)"].mean()
-    mean_indoor_green = result["옥상녹화 실내온도(℃)"].mean()
-    peak_indoor_base = result["기존 지붕 실내온도(℃)"].max()
-    peak_indoor_green = result["옥상녹화 실내온도(℃)"].max()
-    base_energy = (result["기존 지붕 지붕열유입(W)"].clip(lower=0).sum()/1000)
-    green_energy = (result["옥상녹화 지붕열유입(W)"].clip(lower=0).sum()/1000)
-    c1,c2,c3,c4 = st.columns(4)
-    c1.metric("평균 지붕 표면온도 차이", f"{mean_surface_base-mean_surface_green:.2f} ℃", help="기존 지붕 평균 - 옥상녹화 평균")
-    c2.metric("평균 실내온도 차이", f"{mean_indoor_base-mean_indoor_green:.2f} ℃", help="기존 지붕 실내 평균 - 옥상녹화 실내 평균")
-    c3.metric("최고 실내온도 차이", f"{peak_indoor_base-peak_indoor_green:.2f} ℃")
-    c4.metric("지붕 열유입량 차이", f"{base_energy-green_energy:.2f} kWh", help="주간 시간별 양(+)의 지붕 열유입량 단순 합계")
-    st.caption(f"지붕 열관류율 U = {u_roof:.3f} W/㎡K · 환기 열손실계수 = {h_vent:.1f} W/K · 기상자료: {st.session_state['source']}")
-    tab1,tab2,tab3,tab4 = st.tabs(["실내온도", "지붕 표면온도", "지붕 열유입량", "시간별 데이터"])
-    with tab1:
-        plot = result.melt(id_vars="시각", value_vars=["기존 지붕 실내온도(℃)","옥상녹화 실내온도(℃)"], var_name="조건", value_name="온도(℃)")
-        st.plotly_chart(px.line(plot,x="시각",y="온도(℃)",color="조건",markers=True,title="주간 실내온도 변화"),use_container_width=True)
-    with tab2:
-        plot = result.melt(id_vars="시각", value_vars=["기존 지붕 표면온도(℃)","옥상녹화 표면온도(℃)"], var_name="조건", value_name="온도(℃)")
-        st.plotly_chart(px.line(plot,x="시각",y="온도(℃)",color="조건",markers=True,title="주간 지붕 표면온도 변화"),use_container_width=True)
-    with tab3:
-        plot = result.melt(id_vars="시각", value_vars=["기존 지붕 지붕열유입(W)","옥상녹화 지붕열유입(W)"], var_name="조건", value_name="열유입(W)")
-        st.plotly_chart(px.bar(plot,x="시각",y="열유입(W)",color="조건",barmode="group",title="시간별 지붕 열유입량"),use_container_width=True)
-    with tab4:
-        st.dataframe(result.round(2),use_container_width=True)
-        st.download_button("분석 결과 CSV 다운로드",result.to_csv(index=False).encode("utf-8-sig"),
-                           file_name="옥상녹화_열환경_분석결과.csv",mime="text/csv")
-    st.subheader("결과 해석 시 유의사항")
-    st.markdown(f"""
-- 본 시뮬레이션에서 설정한 녹화면적은 **{p['roof_area']*p['green_fraction']:.1f}㎡**입니다.
-- 평균 표면온도 차이는 **{mean_surface_base-mean_surface_green:.2f}℃**, 평균 실내온도 차이는 **{mean_indoor_base-mean_indoor_green:.2f}℃**로 계산되었습니다.
-- 이 모델은 녹화층의 차폐·증발산 효과를 유효 흡수율과 잠열 전환율로 단순화했습니다. 실제 효과는 식생 종류, 수분함량, 배수층, 토양 열물성, 풍속, 그늘, 시공상태에 따라 달라집니다.
-- 실내온도는 1R1C 등가모델의 결과입니다. 건물 전체의 실제 열용량, 냉방기 제어, 창호 일사취득, 재실자 행동, 다실 모델은 상세히 반영하지 않았습니다.
-- 따라서 본 결과는 **설계안 간 상대 비교용**이며, 어린이·고령자 건강 위험이나 안전 여부를 판정하는 진단값으로 사용하면 안 됩니다.
-""")
-    st.download_button("전체 시간별 분석자료 CSV 다운로드",result.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="green_roof_korea_results.csv",mime="text/csv")
-
-with st.expander("계산식 및 수업자료 연계"):
+if "gc_chosen" in st.session_state:
+    chosen=st.session_state["gc_chosen"]; candidates=st.session_state["gc_candidates"]
+    st.header("Green Cap 추천 결과")
+    yr,ag=st.session_state["gc_age"]
+    st.caption(f"대상 건물: {yr}년 준공 · {ag} · {facility} · {city} | 기상자료: {st.session_state['gc_source']}")
+    if st.session_state["gc_unknown"]:
+        st.info("모름으로 선택한 항목에는 연식별 추정값을 적용했습니다: "+", ".join(st.session_state["gc_unknown"]))
+    if st.session_state["gc_load_unknown"]:
+        st.warning("구조 허용하중을 모르는 상태이므로 경량형의 예비 대안만 제시합니다. 포화상태 시스템 참고하중과 별도 물고임 하중을 합산했지만 구조안전 또는 시공 가능 판정은 아닙니다.")
+    if not chosen:
+        st.error("입력한 구조 허용하중·물고임 조건·예산을 만족하는 추천안이 없습니다. 조건을 조정하거나 구조전문가 검토를 진행해 주세요.")
+        st.stop()
+    cols=st.columns(len(chosen))
+    for i,rr in enumerate(chosen):
+        with cols[i]:
+            st.subheader(f"추천 {i+1}안 · {rr['유형']}")
+            st.metric("옥상 녹지 비율",f"{rr['녹지비율(%)']:.0f}%")
+            st.metric("예상 평균 표면온도 저감",f"{rr['평균표면온도저감(℃)']:.2f} ℃")
+            st.metric("예상 평균 실내온도 저감",f"{rr['평균실내온도저감(℃)']:.2f} ℃")
+            st.metric("개략 공사비",f"{rr['총추정공사비(원)']/10000:,.0f} 만원")
+            st.write(f"녹화면적: {rr['녹화면적(㎡)']:.1f}㎡")
+            st.write(f"포화상태 기준 시스템 참고하중: {rr['기본 시스템하중(kgf/㎡)']:.0f} kgf/㎡")
+            st.write(f"배수 불량 물고임 추가하중: {rr['추가 물고임 하중(kgf/㎡)']:.0f} kgf/㎡")
+            st.write(f"총 예비하중: {rr['총 예비하중(kgf/㎡)']:.0f} kgf/㎡")
+            st.write(f"구조 검토: {rr['구조하중검토']}")
+            st.write(f"예산 검토: {rr['예산검토']}")
+    st.subheader("추천안 비교 그래프")
+    compare=pd.DataFrame([{k:r[k] for k in ["유형","녹지비율(%)","평균표면온도저감(℃)","평균실내온도저감(℃)","기본 시스템하중(kgf/㎡)","추가 물고임 하중(kgf/㎡)","총 예비하중(kgf/㎡)","총추정공사비(원)"]} for r in chosen])
+    metric=st.selectbox("그래프 비교 항목",["평균표면온도저감(℃)","평균실내온도저감(℃)","총 예비하중(kgf/㎡)","총추정공사비(원)","녹지비율(%)"])
+    st.plotly_chart(px.bar(compare,x="유형",y=metric,color="녹지비율(%)",text_auto=".2s",title="추천 1안·2안 비교"),use_container_width=True)
+    st.dataframe(compare.rename(columns={"유형":"녹화 유형"}).round(2),use_container_width=True)
+    st.subheader("추천안별 시간별 열환경 비교")
+    tabs=st.tabs([f"추천 {i+1}안" for i in range(len(chosen))])
+    for i,tab in enumerate(tabs):
+        with tab:
+            rr=chosen[i]; sys=dict(SYSTEMS[rr["유형"]]); sys["alpha"]=0.25
+            result,uu,hv=simulate(st.session_state["gc_weather"],st.session_state["gc_p"],rr["녹지비율(%)"]/100,sys)
+            long=result.melt(id_vars="시각",value_vars=["기존 지붕 실내온도(℃)","옥상녹화 실내온도(℃)"],var_name="조건",value_name="실내온도(℃)")
+            st.plotly_chart(px.line(long,x="시각",y="실내온도(℃)",color="조건",markers=True,title="기존 지붕과 추천안의 주간 실내온도"),use_container_width=True)
+            st.download_button(f"추천 {i+1}안 시간별 자료 CSV 다운로드",result.to_csv(index=False).encode("utf-8-sig"),file_name=f"GreenCap_추천{i+1}안_시간별자료.csv",mime="text/csv",key=f"dl_{i}")
+    st.subheader("추천 결과 해석 및 필수 확인")
     st.markdown("""
-**1. 전도 및 열관류율 — 02 정적 전도·대류 Part 1**
-- 층별 열저항: `Rᵢ = dᵢ / λᵢ`
-- 전체 열저항: `R_total = Rsi + ΣRᵢ + Rso`
-- 열관류율: `U = 1 / R_total`
-- 열전달량: `Q = U × A × ΔT`
-
-**2. 대류 및 일사 — 02 Part 1, 04 Radiation**
-- 대류 열전달: `Qcv = A × hc × ΔT`
-- 단파복사 흡수열: `Φsol = A × G × αsol`
-- 본 앱은 외부 대류계수 `hc`와 표면 일사흡수·증발산 항을 이용해 지붕 표면온도를 간이 계산합니다.
-
-**3. 환기 — 02 Part 2, 03 Ventilation**
-- 환기 열손실계수: `Hvent = 0.33 × ACH × V` (W/K)
-- 수업자료의 두 구역 열수지 및 `numpy.linalg.solve(A, b)`는 다중 구역 확장 시 사용할 수 있는 기반입니다. 현재 버전은 한 개 실내존의 1R1C 모델로 단순화했습니다.
-
-**4. 시간별 실내온도 — 05 Transient Conduction**
-- 1R1C 에너지 수지: `C × dTi/dt = ΣQ`
-- 시간 적분: `Ti(t+Δt) = Ti(t) + [ΣQ/C] × Δt`
-- 유효 열용량이 클수록 실내온도 변화가 느려지는 열관성 효과를 반영합니다.
-
-**모델의 한계:** 옥상녹화 토양층의 실제 전도·수분 이동·증발산을 다층 비정상 해석으로 풀지는 않습니다. 토양층 두께는 현재 입력·기록용이며, 녹화층의 영향은 유효 흡수율과 잠열 전환율로 근사합니다. 후속 버전에서는 토양의 열전도율·밀도·비열·수분함량을 입력받는 2R2C 또는 다층 RC 모델로 확장하는 것이 좋습니다.
+- 추천점수는 이 앱의 간이 열환경 모델에서 계산한 표면온도·실내온도 저감 및 열유입 감소를 개략 공사비로 보정한 **비교용 점수**입니다. 법정 최적화 기준이나 성능 보증값이 아닙니다.
+- 시스템 하중은 포화상태의 토양을 포함하는 유형별 참고 시스템 하중으로 가정했습니다. 여기에 사용자가 입력한 배수 불량 시 별도 물고임 깊이(1mm≈1kgf/㎡)를 추가했습니다. 제조사 중량에 물고임/저류수가 이미 포함된 경우 중복 입력하지 않아야 합니다. 적설, 유지관리·이용자 활하중, 기존 옥상층, 국부 집중하중과 구조부식·균열 등은 별도 구조검토가 필요합니다.
+- 구조하중 자료를 모름으로 둔 경우 경량형 후보를 우선 보여주지만, 이는 구조안전 확인이나 시공 가능 판정이 아닙니다. 구조도면·건축물대장 확인과 구조기술자 검토 후 확정해야 합니다.
+- 개략 공사비는 녹화면적×입력 단가입니다. 방수층 보수, 배수·관수설비, 난간·안전시설, 양중, 설계·감리, 구조보강, 부가세·유지관리비가 제외될 수 있습니다.
+- 1990년대 이전의 열관류율·환기회수·열용량은 연식만으로 실제 값을 알 수 없으므로 초기 추정값입니다. 도면·현장조사 자료가 있으면 직접 입력으로 교체하세요.
 """)
+    st.download_button("추천안 비교표 CSV 다운로드",compare.to_csv(index=False).encode("utf-8-sig"),file_name="GreenCap_추천안_비교.csv",mime="text/csv")
 
-st.caption("기상자료 자동조회: Open-Meteo API · 본 도구의 계산 알고리즘은 수업자료의 열전달·열수지 개념을 바탕으로 교육용으로 단순화하여 구현했습니다.")
+with st.expander("계산 방법·추정값·자료 출처"):
+    st.markdown("""
+**열환경 계산(기존 교육용 모델 유지)**
+- 층별 열저항: `Rᵢ = dᵢ / λᵢ`, 전체 열저항 `Rtotal = Rsi + ΣRᵢ + Rso`, 열관류율 `U = 1/Rtotal`
+- 환기 열손실계수: `Hvent = 0.33 × ACH × V`
+- 일사흡수·외부대류의 간이 표면 열수지와 실내 1R1C 과도 열전달을 이용해 기존 지붕과 녹화지붕을 비교합니다.
+- 토양층의 수분 이동·실제 열용량·식생 생리 모델은 계산하지 않습니다. 증발산 효과는 간이 계수로 근사합니다.
+
+**연식별 기본값**
+연식별 외벽·창 U값, ACH, 실내 유효 열용량 및 지붕 구성은 공개된 개별 건물 조사값이 아니라, 미입력 시 분석을 진행하기 위해 설정한 교육용 시나리오 값입니다. 보고서에는 반드시 '연식 기반 추정값'으로 표기해야 합니다.
+
+**옥상녹화 하중 유형 참고**
+KDS 34 70 46은 토양층에 포화상태 중량을 적용하고, 저수용 배수판의 저장수 하중을 추가하도록 규정합니다. 유형별 약 120/200/300 kgf/㎡는 초기 비교용 참고 시스템 하중으로 두었습니다. 물고임 추가값은 별도 입력하며, 실제 시스템의 포화중량·저류수 포함 여부를 제조사 자료로 확인해야 합니다.
+
+**공사비**
+경량형 219,000원/㎡는 국내 옥상녹화 유형 평균 공사비 약 219,000원/㎡를 참고한 시작값입니다. 혼합형·중량형 단가는 편집 가능한 예시 가정이며 실제 견적이 아닙니다.
+""")
+    st.markdown("- [국가건설기준센터 KDS 34 70 46](https://www.kcsc.re.kr/standardCode/viewer/KDS%2034%2070%2046%3A2024-12-10)\n- [국내 옥상녹화 시장·공사비 동향 자료(CODIL)](https://www.codil.or.kr/filebank/original/EC/OTKCEC240693/OTKCEC240693.pdf)\n- [서울시 옥상녹화 지원사업 안내](https://news.seoul.go.kr/env/archives/3763)")
+
+st.caption("Green Cap · 기상자료: Open-Meteo · 교육 및 초기기획용 의사결정 보조 도구")
